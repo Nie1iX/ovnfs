@@ -524,35 +524,22 @@ func (f *FS) ReadDir(name string) ([]os.FileInfo, error) {
 	p := Clean(name)
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	if f.index == nil && f.upper != "" {
-		index, err := walkLayer(f.upper, true, false, p, f.ids)
-		if err != nil {
-			return nil, err
-		}
-		view := FS{upper: f.upper, index: index, layers: f.layers, bottom: f.bottom}
-		return view.readDir(p)
+	view, err := f.dirView(p)
+	if err != nil {
+		return nil, err
 	}
-	return f.readDir(p)
-}
-
-// readDir applies ancestor barriers, whiteouts, opaque directories and shadows.
-func (f *FS) readDir(p string) ([]os.FileInfo, error) {
-	if q, ok := f.bottomOnly(p); ok && !reserved(p) {
-		items, err := f.bottom.ReadDir(q)
+	if q, ok := view.bottomOnly(p); ok && !reserved(p) {
+		items, err := view.bottom.ReadDir(q)
 		if err != nil {
 			return nil, err
 		}
 		return visibleEntries(items), nil
 	}
-	_, info, err := f.lookup(p)
-	if err != nil {
+	if err := view.checkDir(p); err != nil {
 		return nil, err
 	}
-	if !info.IsDir() {
-		return nil, &fs.PathError{Op: "readdir", Path: p, Err: syscall.ENOTDIR}
-	}
 	out := make([]os.FileInfo, 0)
-	_, err = f.mergeDir(p, func(info os.FileInfo) { out = append(out, info) })
+	_, err = view.mergeDir(p, nil, func(info os.FileInfo) { out = append(out, info) })
 	if err != nil {
 		return nil, err
 	}
@@ -560,18 +547,63 @@ func (f *FS) readDir(p string) ([]os.FileInfo, error) {
 	return out, nil
 }
 
+// dirView covers p without warming the rest of a cold upper. The caller
+// holds the read lock for the lifetime of the view.
+func (f *FS) dirView(p string) (*FS, error) {
+	if f.index != nil || f.upper == "" {
+		return f, nil
+	}
+	index, err := walkLayer(f.upper, true, false, p, f.ids)
+	if err != nil {
+		return nil, err
+	}
+	return &FS{upper: f.upper, index: index, layers: f.layers, bottom: f.bottom}, nil
+}
+
+func (f *FS) checkDir(p string) error {
+	_, info, err := f.lookup(p)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return &fs.PathError{Op: "readdir", Path: p, Err: syscall.ENOTDIR}
+	}
+	return nil
+}
+
+// HasChild reports whether a child listed by ReadDir matches the name filter.
+// The filter runs under the read lock and must not call back into f.
+func (f *FS) HasChild(name string, match func(string) bool) (bool, error) {
+	f.await(name)
+	p := Clean(name)
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	view, err := f.dirView(p)
+	if err != nil {
+		return false, err
+	}
+	if q, ok := view.bottomOnly(p); ok && !reserved(p) {
+		return view.mergeBottom(q, nil, match, nil)
+	}
+	if err := view.checkDir(p); err != nil {
+		return false, err
+	}
+	return view.mergeDir(p, match, nil)
+}
+
 // hasChild checks a directory already looked up by Remove or Rename. A
 // missing bottom directory is an error only if it supplied the directory.
 func (f *FS) hasChild(p string) (bool, error) {
 	if q, ok := f.bottomOnly(p); ok {
-		return f.mergeBottom(q, nil, nil)
+		return f.mergeBottom(q, nil, nil, nil)
 	}
-	return f.mergeDir(p, nil)
+	return f.mergeDir(p, nil, nil)
 }
 
-// mergeDir visits the visible children of directory p, stopping at the first
-// when add is nil. In that case only whiteouts need tracking across levels.
-func (f *FS) mergeDir(p string, add func(os.FileInfo)) (found bool, err error) {
+// mergeDir visits the matching visible children of directory p, stopping at
+// the first when add is nil. Only whiteouts need tracking during a probe:
+// the same name matches on every level.
+func (f *FS) mergeDir(p string, match func(string) bool, add func(os.FileInfo)) (found bool, err error) {
 	var seen map[string]bool
 	// q is p as the level merged next holds it (see [Entry.Redirect]).
 	q := p
@@ -583,7 +615,7 @@ func (f *FS) mergeDir(p string, add func(os.FileInfo)) (found bool, err error) {
 			return true, nil
 		}
 		for n, c := range l.children[q] {
-			if seen[n] {
+			if seen[n] || match != nil && !match(n) {
 				continue
 			}
 			if c.Kind == KindWhiteout || add != nil {
@@ -636,7 +668,7 @@ func (f *FS) mergeDir(p string, add func(os.FileInfo)) (found bool, err error) {
 	if stop || f.bottom == nil {
 		return found, nil
 	}
-	below, err := f.mergeBottom(q, seen, add)
+	below, err := f.mergeBottom(q, seen, match, add)
 	if missing(err) {
 		err = nil // an indexed directory need not exist in the bottom
 	}
@@ -644,8 +676,10 @@ func (f *FS) mergeDir(p string, add func(os.FileInfo)) (found bool, err error) {
 }
 
 // mergeBottom applies the same name filter to a probe and a full listing.
-func (f *FS) mergeBottom(q string, seen map[string]bool, add func(os.FileInfo)) (bool, error) {
-	visible := func(name string) bool { return !seen[name] && !strings.HasPrefix(name, whPrefix) }
+func (f *FS) mergeBottom(q string, seen map[string]bool, match func(string) bool, add func(os.FileInfo)) (bool, error) {
+	visible := func(name string) bool {
+		return !seen[name] && !strings.HasPrefix(name, whPrefix) && (match == nil || match(name))
+	}
 	if add == nil {
 		if b, ok := f.bottom.(ChildFinder); ok {
 			return b.HasChild(q, visible)
